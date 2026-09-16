@@ -1,0 +1,203 @@
+---
+title: "开发 AnyTTY 插件"
+description: "使用公开的 Protobuf 协议、守护进程路由、声明式界面和明确的交互目标，构建 daemon 与 TUI 插件。"
+---
+
+import DocLink from '@/components/docs/DocLink.astro'
+
+# 开发 AnyTTY 插件
+
+AnyTTY 插件是一个可同时包含 daemon 和 TUI 组件的安装包。daemon 组件负责持久状态和外部集成，TUI 组件负责展示状态和处理用户交互。两个组件都是连接到已认证 AnyTTY 守护进程的独立子进程。
+
+本文描述当前 `anytty.plugin/1` 契约。线协议以 [`proto/apipb/plugin.proto`](https://github.com/anytty/anytty/blob/main/proto/apipb/plugin.proto) 为准；Go 和 TypeScript SDK 都是这个协议的薄封装。
+
+## 运行模型
+
+```text
+daemon 插件 ── Protobuf ──┐
+                          ├─ AnyTTY daemon ── TUI 宿主 ── TUI 插件
+远程 daemon 插件 ─────────┘          │
+                                    └─ 其他 endpoint daemon
+```
+
+所有插件命令和消息都经过选定的 daemon，包括发给当前 TUI 的消息。daemon 会写入可信的 source 地址，检查 source lease，再转发消息。`send` 成功只表示 daemon 接受了投递；业务操作完成要以插件收到对应的 `PluginReply` 为准。
+
+SDK 中的 endpoint 别名只用于选择连接，不是身份。可路由地址包含 `daemon_id`、`tui_instance_id`、`plugin_id`、`plugin_instance_id` 和 `registration_epoch`。请保存 `register` 返回的地址，不要自行构造地址，也不要暴露私有 source lease。
+
+每个 endpoint 都有自己所属 daemon 持有的插件状态。TUI 可以为每个 endpoint 注册一次，再在本地聚合快照。远程 endpoint 在认证注册后与本地 endpoint 使用相同模型；断线时保留最后一批数据并标记为 stale，重连后重新订阅。
+
+## 包和清单
+
+先创建一个包含 `anytty-plugin.toml` 以及清单所引用可执行文件的目录。ID 必须是类似 `org.example.status` 的点分标识符，API 必须为 `anytty.plugin/1`。
+
+```toml
+id = "org.example.status"
+version = "0.1.0"
+api = "anytty.plugin/1"
+
+[daemon]
+command = ["./status-plugin"]
+start = "daemon"
+restart = "on-failure"
+
+[tui]
+command = ["./status-plugin"]
+start = "tui"
+restart = "on-failure"
+
+[capabilities]
+daemon = ["state.read", "state.write", "events.subscribe", "messages.send"]
+tui = ["state.read", "events.subscribe", "ui.mounts", "ui.panes.bind"]
+
+[[mounts]]
+id = "status.workspace"
+slot = "sidebar"
+surface_id = "status.navigator"
+placement = "sidebar"
+scope = "workspace"
+renderer = "declarative"
+auto_mount = true
+owner_selector = "each_workspace"
+hideable = true
+closeable = true
+
+[[actions]]
+id = "status.refresh"
+label = "刷新"
+contexts = ["mount"]
+default_key = "r"
+behavior = "activate"
+target_policy = "none"
+```
+
+daemon 和 TUI 命令是独立进程，插件也可以只提供其中一个。清单是 capability、mount 和 action 的权威来源：运行时更新不能增加未声明的 action，也不能改变其 behavior 或 target policy。
+
+## 安装和开发
+
+编译可执行文件，然后注册复制出来的包或开发目录：
+
+```sh
+go build -o .artifacts/plugins/status/status-plugin ./cmd/status-plugin
+cp anytty-plugin.toml .artifacts/plugins/status/
+anytty plugin install "$PWD/.artifacts/plugins/status"
+# 开发时直接引用工作目录：
+anytty plugin link "$PWD/.artifacts/plugins/status"
+anytty plugin list
+anytty plugin doctor
+anytty plugin logs org.example.status --component daemon
+```
+
+`install` 会把包复制到插件注册表，`link` 保留对开发目录的引用。`enable`、`disable` 和 `uninstall` 用于更新注册表。daemon 会轮询注册表，只重载发生变化的插件子进程，不会重启核心或影响其他插件。TUI 在启动时确定插件 endpoint 集合；新增 TUI 插件或改变 endpoint 集合后，请新开一个 TUI。
+
+注册表默认位于 `$XDG_CONFIG_HOME/anytty/plugins.yaml`，可用插件命令的 `--registry` 覆盖。日志位于注册表旁的 `plugin-logs/<plugin-id>/`。`doctor` 只检查清单和可执行文件，不执行插件代码。
+
+## 注册和路由消息
+
+Go SDK 位于 `plugin/sdk`，TypeScript SDK 位于 `plugin/sdk-ts`。两者都在 stdout 上使用带长度前缀的 Protobuf frame；日志请写到 stderr。不要实现 JSON-RPC，也不要从插件建立第二条网络连接。
+
+两种语言的注册形状相同：
+
+```ts
+const root = Client.stdio()
+const endpoint = root.forEndpoint('studio')
+const registration = await endpoint.register(create(PluginRegisterRequestSchema, {
+  address: {
+    pluginId: 'org.example.status',
+    pluginInstanceId: randomUUID(),
+    tuiInstanceId: process.env.ANYTTY_TUI_INSTANCE_ID,
+  },
+  topics: ['org.example.status.changed'],
+  allowPeerMessages: true,
+}))
+
+// 即使发给自己，也仍然经过 daemon。
+await endpoint.send(create(PluginMessageSchema, {
+  destination: registration.address,
+  body: { case: 'payload', value: {
+    schema: 'org.example.status.refresh', version: 1,
+    data: new Uint8Array([8, 1]),
+  } },
+}))
+```
+
+需要结果的操作使用唯一 `request_id`，并在该注册的唯一 receive loop 中消费对应 `PluginReply`。`receive` 是有上限的长轮询；批次中的 `resync_required` 为真时，要重新建立受影响的状态 watch。取消只会停止等待本地调用，不能撤销 daemon 已接受的副作用。
+
+消息可以发给单个地址，也可以使用非空 topic 广播。广播订阅必须在注册时声明，daemon 仍会检查 endpoint 和 capability。`trace_id`、`idempotency_key` 和 daemon 提供的 `delivery_sequence` 用于诊断；sequence 不是可恢复的历史游标。
+
+## 持久化和监听状态
+
+只有 daemon service 可以写入自己的插件命名空间。使用带 revision 的 `state.write` 并保证写入幂等。watch 先返回一个原子快照，随后通过完整的 `state_changed` 快照更新。重连或收到 `resync_required` 后，丢弃旧 revision 并重新建立 watch。
+
+TUI 组件应把 daemon 状态当作输入，本地只保留视图状态：选中项、筛选文字、待处理 request ID 和最近应用的 mount revision。daemon 消失时把数据标记为 stale，不要直接删除；恢复后先应用完整快照，再发布新的界面更新。
+
+## 声明界面 surface
+
+插件声明逻辑 surface，宿主负责将它解析到当前 TUI。因此 `active_tab` 或 `active_panel` surface 不需要保存 tab 或 panel ID。
+
+| scope | 常见用途 | 重绑定行为 |
+| --- | --- | --- |
+| `tui` | 当前 TUI 的浮层或命令界面 | 跟随本 TUI 实例 |
+| `workspace` | workspace 共享的侧栏或状态栏 | 每个 workspace 一个 owner |
+| `active_tab` | 标签页标题或内容 | 跟随当前标签页 |
+| `active_panel` | 面板标题或内容 | 跟随当前焦点面板 |
+| `global` | 旧清单的兼容别名 | 新插件应使用明确 scope |
+
+支持的 placement 有 `sidebar`、`statusbar`、`floating`/`overlay`、`menu`、`header` 和 `content`。mount 可以声明 `hideable` 或 `closeable`，这些通用行为由宿主执行。`auto_mount` 必须同时提供 `owner_selector`，例如 `each_workspace` 或 `each_panel`。
+
+当前声明式节点包括 `text`、`badge`、`progress`、`button`、`list`、`row`、`card`、`gap`、`column`、`table`、`tree` 和表单控件（`input`、`select`、`checkbox`）。节点 ID 必须唯一。`card.description` 是第二行信息；前景语义（`primary`、`muted`、`success`、`warning`、`danger`、`info`）和背景语义（`surface`、`elevated`、`selected`、`transparent`）由宿主主题映射。插件不要写 ANSI，也不要调用 TUI render。
+
+通过 `PluginUiMountUpdate` 发送 mount ID、owner、root 树、标题、actions 和 expected revision。宿主确认更新后才能推进 revision。发生冲突或宿主重连时，发送 `PluginUiInit`，根据返回的 mount revisions 重新对齐。`mounted`、`rebound`、`unavailable`、`shown`、`hidden`、`closed` 等生命周期事件也会经 daemon 回送给插件。
+
+当前 API 不会隐式创建 tab、panel 或 floating 容器，也不会暴露终端屏幕文字、历史、选择内容、凭据或内部 reducer 对象。`anytty.plugin/1` 尚不支持 PTY renderer 和插件自行创建布局容器。
+
+## Action 和目标安全
+
+每个 action 都必须写在清单中。它包含标题、可选默认按键、behavior 和 target policy：
+
+| behavior | 宿主操作 |
+| --- | --- |
+| `activate` | 把交互事件送给插件 |
+| `hide`、`show`、`toggle` | 改变 surface 可见性 |
+| `close` | 关闭声明的 mount |
+
+| target policy | 提供的上下文 |
+| --- | --- |
+| `none` | 没有面板目标，适合筛选和界面控制 |
+| `active_panel` | action 执行时的活动面板 |
+| `focused_panel` | 用户触发 action 时拥有焦点的面板 |
+| `source_panel` | 产生原始交互的面板 |
+
+每次交互都会携带 TUI、surface、来源节点和 binding revision，封装在短期 `PluginTargetContext` 中。若 action 要绑定终端，必须在 operation 中原样返回这个 context。宿主会再次检查来源插件、endpoint、context 是否过期以及 binding revision；之后才执行 attach。焦点之后发生变化不会重定向早先的点击。`target_policy = none` 仍会经过 daemon，但不能绑定面板。
+
+用户可以在 TUI 配置中覆盖或禁用清单里的按键：
+
+```yaml
+tui:
+  plugin_shortcuts:
+    org.example.status/status.refresh: ctrl-alt-r
+```
+
+空值表示禁用。`Escape` 始终保留用于退出插件焦点。宿主按焦点、panel/floating、tab、workspace，再到显式启用的 global 顺序解决冲突。
+
+## UI 查询和多个 endpoint
+
+发送 `ui.read` 查询前要在 TUI component 清单中声明 `ui.read`。返回的类型化 `PluginUiSnapshot` 包含 TUI 实例、reducer generation、owners、active context、panel/floating view ID 和已提交的终端引用。读取不会授予修改权限；绑定操作仍必须来自真实用户交互签发的 target context。
+
+多个 endpoint 使用 `root.forEndpoint(endpointID)`，为每个 daemon 单独注册一个 child。让行或资源保存其 endpoint 所有权。聚合界面可以固定使用一个 control daemon，而行数据来自其他 daemon。control daemon 不可用时冻结该界面，恢复后用完整快照继续；不要静默把 mount 转移到另一个 daemon。
+
+## 安全和兼容性
+
+Capability 是宿主 API 检查，不是 OS 沙箱。插件以当前用户身份运行，仍可能访问该用户可访问的文件和网络。保持 capability 最小化，校验所有输入，限制队列和 deadline，绝不要记录 source lease 或终端内容。
+
+使用生成的 Protobuf 类型，并在转发消息时保留未知字段。用 `schema` 和 `version` 为插件 payload 做版本管理。不要依赖 endpoint 显示名、进程 ID 或 TUI 的进程内数据结构。
+
+## 故障排查
+
+1. 运行 `anytty plugin doctor`，再查看 `anytty plugin logs ID --component daemon` 或 `tui-INSTANCE_ID`。
+2. 确认清单 ID、API 版本、可执行文件路径和请求所需 capability 一致。
+3. 检查每个组件注册时的 `daemon_service` 值，并保存返回的 lease。
+4. 如果 surface 不显示，检查 scope、placement、owner selector 和 mount revision；重连后发送 `PluginUiInit`。
+5. 如果点击绑定了错误面板，检查捕获的 `PluginTargetContext` 和 binding revision。不要根据当前焦点重新计算目标。
+6. 如果远程行变成 stale，只重连对应 endpoint 并重新订阅它的 state watch。
+
+完整实现可以参考 [`plugins/agents`](https://github.com/anytty/anytty/tree/main/plugins/agents)、[Go SDK](https://github.com/anytty/anytty/tree/main/plugin/sdk) 和 [TypeScript SDK](https://github.com/anytty/anytty/tree/main/plugin/sdk-ts)。Agent 集成也见 <DocLink locale="zh-CN" path="agents/overview">Agent 使用指南</DocLink>。

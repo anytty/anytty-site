@@ -1,0 +1,203 @@
+---
+title: "Build AnyTTY plugins"
+description: "Create daemon and TUI plugins that use the public Protobuf protocol, daemon routing, declarative surfaces and explicit interaction targets."
+---
+
+import DocLink from '@/components/docs/DocLink.astro'
+
+# Build AnyTTY plugins
+
+An AnyTTY plugin is one package with optional daemon and TUI components. The daemon component owns durable state and integrations; the TUI component renders that state and handles user interaction. Both are ordinary child processes connected to an authenticated AnyTTY daemon.
+
+This guide describes the current `anytty.plugin/1` contract. The wire schema is the source of truth in [`proto/apipb/plugin.proto`](https://github.com/anytty/anytty/blob/main/proto/apipb/plugin.proto); the Go and TypeScript SDKs are thin clients over that schema.
+
+## The runtime model
+
+```text
+daemon plugin ── Protobuf ──┐
+                             ├─ AnyTTY daemon ── TUI host ── TUI plugin
+remote daemon plugin ───────┘          │
+                                       └─ other endpoint daemons
+```
+
+Every plugin command and message goes through the selected daemon, including a message addressed to the same TUI. The daemon stamps the source address, checks the source lease and forwards the message. A successful `send` means that delivery was accepted; a business operation finishes only when the plugin receives the matching `PluginReply`.
+
+Endpoint aliases select a connection in the SDK. They are not identities. A routable address contains `daemon_id`, `tui_instance_id`, `plugin_id`, `plugin_instance_id` and `registration_epoch`. Keep the address returned by `register`; do not manufacture one or expose the private source lease.
+
+Each connected endpoint has its own daemon-owned plugin state. A TUI can register once per endpoint and aggregate snapshots locally. A remote endpoint is therefore no different from a local endpoint after it has authenticated and registered. If an endpoint disconnects, retain its last rows as stale and resubscribe after reconnecting.
+
+## Package and manifest
+
+Start with a directory containing `anytty-plugin.toml` and the executable(s) named by the manifest. IDs must be dotted identifiers such as `org.example.status`; the API must be `anytty.plugin/1`.
+
+```toml
+id = "org.example.status"
+version = "0.1.0"
+api = "anytty.plugin/1"
+
+[daemon]
+command = ["./status-plugin"]
+start = "daemon"
+restart = "on-failure"
+
+[tui]
+command = ["./status-plugin"]
+start = "tui"
+restart = "on-failure"
+
+[capabilities]
+daemon = ["state.read", "state.write", "events.subscribe", "messages.send"]
+tui = ["state.read", "events.subscribe", "ui.mounts", "ui.panes.bind"]
+
+[[mounts]]
+id = "status.workspace"
+slot = "sidebar"
+surface_id = "status.navigator"
+placement = "sidebar"
+scope = "workspace"
+renderer = "declarative"
+auto_mount = true
+owner_selector = "each_workspace"
+hideable = true
+closeable = true
+
+[[actions]]
+id = "status.refresh"
+label = "Refresh"
+contexts = ["mount"]
+default_key = "r"
+behavior = "activate"
+target_policy = "none"
+```
+
+The daemon and TUI commands are independent processes. A package may provide only one of them. The manifest is authoritative for capabilities, mounts and actions: runtime updates cannot add an undeclared action or change its behavior and target policy.
+
+## Install and develop
+
+Build the executable, then register either a copied package or a development directory:
+
+```sh
+go build -o .artifacts/plugins/status/status-plugin ./cmd/status-plugin
+cp anytty-plugin.toml .artifacts/plugins/status/
+anytty plugin install "$PWD/.artifacts/plugins/status"
+# During development, point the registry at the working directory:
+anytty plugin link "$PWD/.artifacts/plugins/status"
+anytty plugin list
+anytty plugin doctor
+anytty plugin logs org.example.status --component daemon
+```
+
+`install` copies the package into the plugin registry; `link` keeps a reference to the development directory. `enable`, `disable` and `uninstall` update the registry. The daemon polls the registry and reloads changed plugin child processes without restarting its core or unrelated plugins. A running TUI chooses its plugin endpoint set when it starts, so open a new TUI after adding a new TUI plugin or changing its endpoint set.
+
+The registry is normally `$XDG_CONFIG_HOME/anytty/plugins.yaml`. Override it with the plugin command's `--registry` flag. Logs are stored beside the registry under `plugin-logs/<plugin-id>/`. `doctor` validates manifests and executable files without executing plugin code.
+
+## Register and route messages
+
+Use the Go SDK from `plugin/sdk` or the TypeScript SDK from `plugin/sdk-ts`. Both use length-prefixed Protobuf frames on stdout; write logs to stderr. Do not implement JSON-RPC or create a second network connection from a plugin.
+
+The registration shape is the same in both languages:
+
+```ts
+const root = Client.stdio()
+const endpoint = root.forEndpoint('studio')
+const registration = await endpoint.register(create(PluginRegisterRequestSchema, {
+  address: {
+    pluginId: 'org.example.status',
+    pluginInstanceId: randomUUID(),
+    tuiInstanceId: process.env.ANYTTY_TUI_INSTANCE_ID,
+  },
+  topics: ['org.example.status.changed'],
+  allowPeerMessages: true,
+}))
+
+// This still travels through the daemon.
+await endpoint.send(create(PluginMessageSchema, {
+  destination: registration.address,
+  body: { case: 'payload', value: {
+    schema: 'org.example.status.refresh', version: 1,
+    data: new Uint8Array([8, 1]),
+  } },
+}))
+```
+
+Use a unique `request_id` for operations that need a result and consume the matching `PluginReply` from the one receive loop for that registration. `receive` is long-polling and bounded; a `resync_required` batch means that affected state watches must be established again. Cancellation stops waiting for the local call but cannot undo a side effect already accepted by the daemon.
+
+Messages may target one address or use a non-empty topic for a broadcast. Broadcast subscriptions are explicit at registration, and the daemon still applies endpoint and capability checks. Use `trace_id`, `idempotency_key` and the daemon-provided `delivery_sequence` for diagnostics; the sequence is not a replay cursor.
+
+## Persist and watch state
+
+Only a daemon service may write its plugin namespace. Use `state.write` with optimistic revisions and make writes idempotent. A watch begins with one atomic snapshot and then receives full `state_changed` snapshots. On reconnect or `resync_required`, discard older revisions and start the watch again.
+
+The TUI component should treat daemon state as input and keep only view state locally: selected item, filter text, pending request IDs and the last applied mount revision. If a daemon disappears, mark its data stale instead of deleting it. When it returns, apply the fresh snapshot before publishing a new surface update.
+
+## Declare a surface
+
+Plugins describe a logical surface; the host resolves it to the current TUI. A plugin does not need to store a tab or panel ID for an `active_tab` or `active_panel` surface.
+
+| Scope | Typical use | Rebinding |
+| --- | --- | --- |
+| `tui` | A TUI-wide overlay or command surface | Stays with this TUI instance |
+| `workspace` | Sidebar or status bar shared by a workspace | One owner per workspace |
+| `active_tab` | Tab header or tab page | Follows the active tab |
+| `active_panel` | Panel header or panel content | Follows the focused panel |
+| `global` | Compatibility alias for older manifests | Prefer an explicit scope |
+
+Supported placements are `sidebar`, `statusbar`, `floating`/`overlay`, `menu`, `header` and `content`. A mount can be `hideable` or `closeable`; the host owns those generic behaviors. `auto_mount` requires an `owner_selector`, for example `each_workspace` or `each_panel`.
+
+Current declarative nodes include `text`, `badge`, `progress`, `button`, `list`, `row`, `card`, `gap`, `column`, `table`, `tree` and `form` controls (`input`, `select`, `checkbox`). Node IDs must be unique. `card.description` is the secondary line; semantic foreground values (`primary`, `muted`, `success`, `warning`, `danger`, `info`) and background values (`surface`, `elevated`, `selected`, `transparent`) are mapped by the host theme. Plugins do not write ANSI or call the TUI renderer.
+
+Send `PluginUiMountUpdate` with the mount ID, owner, root tree, title, actions and the expected revision. Apply a revision only after the host acknowledges the update. If the revision conflicts or the host reconnects, send `PluginUiInit` and reconcile the returned mount revisions. Lifecycle events (`mounted`, `rebound`, `unavailable`, `shown`, `hidden`, `closed`) are routed back through the daemon.
+
+The current API does not create tabs, panels or floating containers implicitly. It also does not expose terminal screen text, history, selection contents, credentials or internal reducer objects. A PTY renderer and plugin-created layout containers are not supported in `anytty.plugin/1`.
+
+## Actions and target safety
+
+Declare every action in the manifest. An action has a label, optional default key, behavior and target policy:
+
+| Behavior | Host operation |
+| --- | --- |
+| `activate` | Deliver the interaction to the plugin |
+| `hide`, `show`, `toggle` | Change surface visibility |
+| `close` | Close the declared mount |
+
+| Target policy | Context supplied |
+| --- | --- |
+| `none` | No panel target; safe for filters and surface controls |
+| `active_panel` | Panel active when the action is handled |
+| `focused_panel` | Panel that had focus when the user invoked it |
+| `source_panel` | Panel that produced the source interaction |
+
+Every interaction carries the TUI, surface, source node and binding revision in a short-lived `PluginTargetContext`. If an action binds a terminal, return that exact context in the operation. The host rechecks the source plugin, endpoint, context expiry and binding revision before attaching. A later focus change cannot redirect an earlier click. `target_policy = none` still routes through the daemon, but cannot bind a panel.
+
+Users can override or disable declared keys in TUI configuration without changing the manifest:
+
+```yaml
+tui:
+  plugin_shortcuts:
+    org.example.status/status.refresh: ctrl-alt-r
+```
+
+An empty value disables the binding. `Escape` remains reserved for leaving plugin focus. The host resolves conflicts by focus, panel/floating, tab, workspace and then explicitly enabled global bindings.
+
+## UI queries and multiple endpoints
+
+Declare `ui.read` before sending a `ui.read` query. The reply is a typed `PluginUiSnapshot` containing the TUI instance, reducer generation, owners, active context, panel/floating view IDs and committed terminal references. It does not grant permission to mutate the UI; a user interaction must mint the separate target context used by a bind operation.
+
+For multiple endpoints, call `root.forEndpoint(endpointID)` once per daemon and register each child separately. Keep endpoint ownership with the row or resource it describes. A control surface may use one fixed daemon while rows point to other daemon IDs. If the control daemon is unavailable, freeze that surface and resume it from a complete snapshot after reconnecting; do not silently migrate its mount to another daemon.
+
+## Security and compatibility
+
+Capabilities are host API checks, not an OS sandbox. Plugins run as trusted processes under the user account and may still access files and networks available to that account. Keep capabilities narrow, validate all incoming payloads, bound queues and deadlines, and never log source leases or terminal content.
+
+Use generated Protobuf types and preserve unknown fields when forwarding messages. Version plugin payloads with `schema` and `version`. Do not depend on endpoint display names, process IDs or in-process TUI data structures.
+
+## Troubleshooting checklist
+
+1. Run `anytty plugin doctor` and inspect `anytty plugin logs ID --component daemon` or `tui-INSTANCE_ID`.
+2. Confirm the manifest ID, API version, executable path and declared capability match the request.
+3. Check that each component registered with the expected `daemon_service` value and retained its returned lease.
+4. If a surface is missing, verify its scope, placement, owner selector and mount revision; send `PluginUiInit` after reconnecting.
+5. If a click targets the wrong panel, stop and inspect the captured `PluginTargetContext` and binding revision. Never recompute the target from current focus.
+6. If a remote row is stale, reconnect only that endpoint and resubscribe its state watch.
+
+See the complete implementation in [`plugins/agents`](https://github.com/anytty/anytty/tree/main/plugins/agents), the [Go SDK](https://github.com/anytty/anytty/tree/main/plugin/sdk), and the [TypeScript SDK](https://github.com/anytty/anytty/tree/main/plugin/sdk-ts). Agent integrations are also covered in <DocLink locale="en" path="agents/overview">the Agent guide</DocLink>.

@@ -320,6 +320,15 @@
         ]
       },
       {
+        "path": "agents/plugins",
+        "zh": "开发 AnyTTY 插件",
+        "en": "Build AnyTTY plugins",
+        "aliases": [
+          "plugin-development",
+          "plugins"
+        ]
+      },
+      {
         "path": "agents/remote-task",
         "zh": "完成一个远端任务",
         "en": "Complete a remote task"
